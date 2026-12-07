@@ -8,6 +8,7 @@
 /hair_test/
 /reference_masks/
 /review_masks/
+/outputs/
 
 # 공유해도 되는 기준 데이터 (사진 아님)
 !/data/
