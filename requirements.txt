@@ -1,0 +1,5 @@
+# Python 3.9-3.12 (mediapipe wheels are not published for every newer Python)
+mediapipe>=0.10.14
+numpy
+Pillow>=9.1
+scipy>=1.7

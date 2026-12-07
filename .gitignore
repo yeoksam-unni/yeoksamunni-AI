@@ -1,0 +1,36 @@
+# Local portraits, masks, and review previews
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[wW][eE][bB][pP]
+*.heic
+/photos/
+/hair_test/
+/reference_masks/
+/review_masks/
+
+# 공유해도 되는 기준 데이터 (사진 아님)
+!/data/
+!/data/reference_mask.png
+!/data/labelmap.txt
+# data/reference.json 은 json이라 원래 제외되지 않음
+
+# 프론트 아이콘 등 앱 이미지 (나중에 프론트 추가 시)
+!/frontend/public/**/*.png
+!/frontend/src/assets/**/*.png
+
+# CVAT archives and downloaded model weights
+*.zip
+*.task
+*.tflite
+
+# Local Python environment and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local secrets
+.env
+.env.*
+!.env.example
