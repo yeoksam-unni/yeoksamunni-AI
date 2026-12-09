@@ -27,9 +27,12 @@
 
 # Local Python environment and caches
 .venv/
+.venv-linux/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.claude/
+.vscode/
 
 # Local secrets
 .env

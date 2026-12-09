@@ -7,7 +7,7 @@ Library use (e.g. from an API server; load once, call per photo):
 
 CLI use (writes <stem>_mask.png and <stem>.json for frontend development):
 
-    python face_segment.py --reference IMG_3096.jpeg --annotations reference_masks.zip \
+    python face_segment.py --reference photos/IMG_3096.jpeg --annotations reference_masks \
         --model face_landmarker.task --photo photos/IMG_01.png --out-dir outputs
 """
 import argparse
@@ -21,20 +21,28 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 from scipy.spatial import Delaunay
 
-
+# 이미지 로딩 후 RGB 넘파이 배열로 바꿈
 def load_photo(path):
     with Image.open(path) as image:
         return np.array(ImageOps.exif_transpose(image).convert("RGB"))
 
-
-def reference_data(archive_path, photo_path):
+#CVAT export(zip 파일 또는 압축 푼 폴더)에서 파일 하나를 bytes로 읽음
+def read_member(archive_path, name):
+    archive_path = Path(archive_path)
+    if archive_path.is_dir():
+        return (archive_path / name).read_bytes()
     with ZipFile(archive_path) as archive:
-        labelmap = archive.read("labelmap.txt")
-        member = f"SegmentationClass/{Path(photo_path).stem}.png"
-        with Image.open(io.BytesIO(archive.read(member))) as image:
-            mask = np.array(image.convert("RGB"))
-            if image.mode in ("L", "I", "I;16"):
-                raise ValueError("Use a CVAT RGB or palette PNG export with labelmap.txt.")
+        return archive.read(name)
+
+
+#zip파일(또는 폴더) 안에 있는 reference data, segmentation 마스크 찾음
+def reference_data(archive_path, photo_path):
+    labelmap = read_member(archive_path, "labelmap.txt")
+    member = f"SegmentationClass/{Path(photo_path).stem}.png"
+    with Image.open(io.BytesIO(read_member(archive_path, member))) as image:
+        mask = np.array(image.convert("RGB"))
+        if image.mode in ("L", "I", "I;16"):
+            raise ValueError("Use a CVAT RGB or palette PNG export with labelmap.txt.")
     for line in labelmap.decode("utf-8-sig").splitlines():
         fields = line.split(":")
         if fields[0].strip().lower() == "background":
@@ -42,6 +50,7 @@ def reference_data(archive_path, photo_path):
     raise ValueError("Missing background color in labelmap.txt")
 
 
+#labelmap을 {부위 이름: (R, G, B)} 딕셔너리 형태로 바꿈
 def parse_labelmap(labelmap):
     """Return {label name: (r, g, b)} from CVAT labelmap.txt bytes."""
     colors = {}
@@ -51,16 +60,23 @@ def parse_labelmap(labelmap):
             colors[name] = tuple(map(int, rgb.split(",")))
     return colors
 
-
-def points(detector, mp, pixels):
+#사진에서 얼굴 랜드마크의 468개 픽셀 좌표 구함
+#mp -> MediaPipe로 좌표는 0~1 사이 비율 : 너비, 높이를 곱해 픽셀 좌표로
+def points(detector, mp, pixels, depth=False):
+    """(468, 2) landmark pixels. depth=True also returns each landmark's height toward the
+    camera in pixels (MediaPipe z flipped and scaled like x), used by the shading filters."""
     image = mp.Image(image_format=mp.ImageFormat.SRGB, data=pixels)
     faces = detector.detect(image).face_landmarks
-    if len(faces) != 1:
+    if len(faces) != 1: #얼굴이 정확히 1개가 아니면 에러남
         raise ValueError(f"Expected one detectable face, found {len(faces)}")
     height, width = pixels.shape[:2]
-    return np.array([(p.x * (width - 1), p.y * (height - 1)) for p in faces[0][:468]])
+    landmarks = np.array([(p.x * (width - 1), p.y * (height - 1)) for p in faces[0][:468]])
+    if not depth:
+        return landmarks
+    return landmarks, np.array([-p.z * (width - 1) for p in faces[0][:468]])
 
-
+#reference mask를 삼각형 단위로 새 사진 모양에 맞게 휘어서(wrap) 옮기기
+#뒤집힌 삼각형을 건너뛰기 때문에 고개 많이 돌린 사진을 잘 읽지 못함
 def transfer(mask, source, target, triangles, shape, background):
     height, width = shape
     result = np.empty((height, width, 3), dtype=np.uint8)
@@ -85,14 +101,17 @@ def transfer(mask, source, target, triangles, shape, background):
         result[y[inside][valid], x[inside][valid]] = mask[xy[valid, 1], xy[valid, 0]]
     return result
 
-
+#이미 영역을 실제로 보이는 피부에 맞게 다시 그림
 def refine_forehead(mask, pixels, landmarks, segmenter, mp, forehead, background):
     image = mp.Image(image_format=mp.ImageFormat.SRGB, data=pixels)
     segmentation = segmenter.segment(image)
     face_skin = segmentation.category_mask.numpy_view().reshape(mask.shape[:2]) == 3  # SelfieMulticlass face-skin
     # Follow the upper brows, extending only the search window toward the scalp.
+    #양쪽 눈썹 윗선 점 10개
     brow = landmarks[[70, 63, 105, 66, 107, 336, 296, 334, 293, 300]]
+    #눈썹 중심 - 턱 끝
     up = brow.mean(axis=0) - landmarks[152]
+    #얼굴 좌우 끝
     sides = landmarks[[127, 356]]
     outline = np.vstack([sides[0], brow, sides[1], sides[1] + up, sides[0] + up])
     region = Image.new("L", (mask.shape[1], mask.shape[0]))
@@ -101,7 +120,7 @@ def refine_forehead(mask, pixels, landmarks, segmenter, mp, forehead, background
     available = (mask == background).all(axis=2)
     mask[available & np.asarray(region).astype(bool) & face_skin] = forehead
 
-
+#모델과 reference data를 한 번만 로드하고 사진마다 segment 호출
 class FaceSegmenter:
     """Loads the reference mask and MediaPipe models once; segments photos on demand."""
 
@@ -138,16 +157,17 @@ class FaceSegmenter:
             self._stack.close()
             raise
 
-    def segment(self, pixels):
+    def segment(self, pixels, depth=False):
         """RGB uint8 array -> (RGB label mask, landmarks as a (468, 2) pixel array).
 
+        depth=True adds a third value: each landmark's height toward the camera (468,).
         Raises ValueError unless exactly one face is detected.
         """
-        target = points(self.detector, self._mp, pixels)
+        target, heights = points(self.detector, self._mp, pixels, depth=True)
         mask = transfer(self.mask, self.source, target, self.triangles, pixels.shape[:2], self.background)
         if self.segmenter:
             refine_forehead(mask, pixels, target, self.segmenter, self._mp, self.forehead, self.background)
-        return mask, target
+        return (mask, target, heights) if depth else (mask, target)
 
     def close(self):
         self._stack.close()
@@ -174,7 +194,7 @@ def main():
     pixels = load_photo(args.photo)
     try:
         with FaceSegmenter(args.reference, args.annotations, args.model, args.skin_model) as segmenter:
-            mask, landmarks = segmenter.segment(pixels)
+            mask, landmarks, depth = segmenter.segment(pixels, depth=True)
             labels = segmenter.labels
     except ValueError as error:
         parser.error(f"{args.photo.name}: {error}")
@@ -186,6 +206,7 @@ def main():
         "width": width,
         "height": height,
         "landmarks": np.round(landmarks, 2).tolist(),
+        "depth": np.round(depth, 2).tolist(),
         "labels": {name: list(rgb) for name, rgb in labels.items()},
     }), encoding="utf-8")
     print(f"Wrote {mask_path} and {json_path}")
